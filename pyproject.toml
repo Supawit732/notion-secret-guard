@@ -19,3 +19,4 @@ packages = ["notion_secret_guard"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
