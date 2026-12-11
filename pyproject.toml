@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "notion-secret-guard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hide passwords, API keys, private keys and IPs before text is written to Notion"
 readme = "README.md"
 requires-python = ">=3.10"

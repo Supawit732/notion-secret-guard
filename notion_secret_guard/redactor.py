@@ -74,16 +74,26 @@ _NOT_A_VALUE = {
 
 
 def _is_placeholder_value(value: str) -> bool:
-    v = value.strip().rstrip("),;").strip("\"'`").strip()
+    raw = value.strip().rstrip(",;").strip("\"'`").strip()
+    if raw and _TEMPLATE_VALUE.match(raw):
+        return True
+    v = raw.rstrip(")").strip()
     if not v:
         return True
     if v.lower() in _NOT_A_VALUE:
         return True
     if set(v) <= set("*x•.-_X"):  # ****, xxxx, ...
         return True
-    if v[0] in "$<{[(%" or v.startswith(("os.environ", "os.getenv", "env(", "process.env")):
-        return True  # ${VAR}, <your-password>, {{ secret }}, [REDACTED], env lookups
+    if _TEMPLATE_VALUE.match(v) or v.startswith(("os.environ", "os.getenv", "env(", "process.env", "getenv(")):
+        return True
     return False
+
+
+# ${VAR}, $VAR, %VAR%, %(name)s, <your-password>, {{ secret }}, {password}, [REDACTED], (optional).
+# A value that only starts with "$" or "%" (like "$N2Gk...") is still treated as a password.
+_TEMPLATE_VALUE = re.compile(
+    r"^(?:\$\{[^}]*\}|\$[A-Z_][A-Z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|%\([A-Za-z_]+\)s|<[^<>]*>"
+    r"|\{\{.*\}\}|\{[A-Za-z_]*\}|\[[A-Za-z_ :]*\]|\([A-Za-z ]*\))$")
 
 
 # --------------------------------------------------------------------------
@@ -152,6 +162,14 @@ _RULES: List[Rule] = [
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b"), 0, None),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35,}"), 0, None),
     ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}"), 0, None),
+    # More token formats; prefixes as documented by the vendors and listed in gitleaks (MIT).
+    ("groq_key", re.compile(r"\bgsk_[A-Za-z0-9]{40,}"), 0, None),
+    ("xai_key", re.compile(r"\bxai-[A-Za-z0-9]{40,}"), 0, None),
+    ("sendgrid_key", re.compile(r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}"), 0, None),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{36}"), 0, None),
+    ("shopify_token", re.compile(r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}"), 0, None),
+    ("twilio_key", re.compile(r"\bSK[0-9a-fA-F]{32}\b"), 0, None),
+    ("google_oauth_token", re.compile(r"\bya29\.[A-Za-z0-9_\-]{20,}"), 0, None),
     ("telegram_bot_token", re.compile(r"(?<![\d])\d{8,10}:AA[A-Za-z0-9_\-]{33}"), 0, None),
     ("discord_bot_token", re.compile(r"\b[MNO][A-Za-z\d_\-]{23,27}\.[A-Za-z\d_\-]{6}\.[A-Za-z\d_\-]{27,}"), 0, None),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}"), 0, None),
@@ -200,6 +218,114 @@ _PRIVATE_NETS = [ipaddress.ip_network(n) for n in
                  ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10")]
 
 
+
+# --------------------------------------------------------------------------
+# Financial and ID numbers
+# --------------------------------------------------------------------------
+
+def luhn_valid(digits: str) -> bool:
+    """Luhn (mod 10) check used by payment cards."""
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        n = ord(ch) - 48
+        if i % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _card_brand_ok(d: str) -> bool:
+    """Issuer prefix and length of the main card networks."""
+    n = len(d)
+    p2, p3, p4, p6 = int(d[:2]), int(d[:3]), int(d[:4]), int(d[:6])
+    if d[0] == "4":
+        return n in (13, 16, 19)                                   # Visa
+    if 51 <= p2 <= 55 or 2221 <= p4 <= 2720:
+        return n == 16                                             # Mastercard
+    if p2 in (34, 37):
+        return n == 15                                             # Amex
+    if d.startswith("6011") or p2 == 65 or 644 <= p3 <= 649 or 622126 <= p6 <= 622925:
+        return 16 <= n <= 19                                       # Discover
+    if 3528 <= p4 <= 3589:
+        return 16 <= n <= 19                                       # JCB
+    if p2 == 62:
+        return 16 <= n <= 19                                       # UnionPay
+    if p2 in (36, 38, 39) or 300 <= p3 <= 305:
+        return 14 <= n <= 19                                       # Diners
+    return False
+
+
+_CARD_CANDIDATE = re.compile(
+    r"(?<![\d.])(?:"
+    r"\d{4}([ \-]?)\d{4}\1\d{4}\1\d{4}(?:\1\d{1,3})?"   # 16-19 digits in groups of 4
+    r"|\d{4}([ \-]?)\d{6}\2\d{4,5}"                     # Amex / Diners: 4-6-5 / 4-6-4
+    r"|\d{13,19}"
+    r")(?![\d]|\.\d)")
+
+_THAI_ID_KEYWORD = re.compile(
+    r"(?i)(?:ประชาชน|ปชช|เลขประจำตัว|บัตร|national\s*id|citizen\s*id|\bid\s*(?:card|no|number)|thai\s*id)")
+_THAI_ID_CANDIDATE = re.compile(r"(?<![\d.\-])\d([ \-]?)\d{4}\1\d{5}\1\d{2}\1\d(?![\d]|[\-.]\d)")
+
+
+def thai_id_valid(digits: str) -> bool:
+    """Checksum of the 13-digit Thai national ID number."""
+    if len(digits) != 13 or digits[0] in "09":
+        return False
+    total = sum(int(digits[i]) * (13 - i) for i in range(12))
+    return (11 - total % 11) % 10 == int(digits[12])
+
+
+# Thai bank accounts are usually written xxx-x-xxxxx-x (10 digits).
+_TH_BANK_FORMATTED = re.compile(r"(?<![\d\-.])\d{3}-\d-\d{5}-\d(?![\d]|[\-.]\d)")
+# Any 10-12 digit number (spaces or dashes allowed) shortly after an account keyword.
+_BANK_NUMBER = re.compile(r"(?<![\d\-.])\d(?:[ \-]?\d){9,11}(?![\d]|[\-.]\d)")
+_BANK_KEYWORD = re.compile(
+    r"(?i)(?:บัญชี|บช\.?|ธนาคาร|โอนเข้า|โอนไป|พร้อมเพย์|promptpay|"
+    r"\baccount\b|\bacct\b|\ba/c\b|\bbank\b|\bacc(?:ount)?\s*(?:no|number|#))")
+_BANK_WINDOW = 40
+
+_IBAN_CANDIDATE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b")
+
+
+def _iban_valid(raw: str) -> bool:
+    s = raw.replace(" ", "")
+    if not 15 <= len(s) <= 34:
+        return False
+    moved = s[4:] + s[:4]
+    try:
+        return int("".join(str(int(ch, 36)) for ch in moved)) % 97 == 1
+    except ValueError:
+        return False
+
+
+def _find_financial(text: str) -> List[Finding]:
+    found: List[Finding] = []
+    for m in _CARD_CANDIDATE.finditer(text):
+        digits = re.sub(r"\D", "", m.group(0))
+        if 13 <= len(digits) <= 19 and _card_brand_ok(digits) and luhn_valid(digits):
+            found.append(Finding("card_number", m.start(), m.end()))
+    for m in _THAI_ID_CANDIDATE.finditer(text):
+        if not thai_id_valid(re.sub(r"\D", "", m.group(0))):
+            continue
+        # Written 1-2345-67890-12-3 it is clearly an ID; 13 bare digits (which
+        # could be a millisecond timestamp) only count after an ID keyword.
+        window = text[max(0, m.start() - _BANK_WINDOW): m.start()]
+        if m.group(1) or _THAI_ID_KEYWORD.search(window):
+            found.append(Finding("thai_national_id", m.start(), m.end()))
+    for m in _TH_BANK_FORMATTED.finditer(text):
+        found.append(Finding("bank_account", m.start(), m.end()))
+    for m in _BANK_NUMBER.finditer(text):
+        window = text[max(0, m.start() - _BANK_WINDOW): m.start()]
+        if _BANK_KEYWORD.search(window):
+            found.append(Finding("bank_account", m.start(), m.end()))
+    for m in _IBAN_CANDIDATE.finditer(text):
+        if _iban_valid(m.group(0)):
+            found.append(Finding("iban", m.start(), m.end()))
+    return found
+
+
 # --------------------------------------------------------------------------
 # Core
 # --------------------------------------------------------------------------
@@ -243,6 +369,7 @@ def find_secrets(
     redact_ips: bool = True,
     allow_ips: Iterable[str] = (),
     redact_private_ips: bool = True,
+    redact_financial: bool = True,
     extra_patterns: Sequence[Tuple[str, "str | Pattern[str]"]] = (),
 ) -> List[Finding]:
     """Return the secrets in ``text`` (kind and position only), without changing it."""
@@ -270,6 +397,9 @@ def find_secrets(
                 strip = ",;." if validator is _password_phrase_ok else ",;"
                 end = start + len(value.rstrip(strip))
             spans.append(Finding(kind, start, end))
+
+    if redact_financial:
+        spans.extend(_find_financial(text))
 
     # Random-looking strings with a keyword shortly before them.
     for m in _RANDOM_CANDIDATE.finditer(text):
@@ -314,6 +444,7 @@ def redact(
     redact_ips: bool = True,
     allow_ips: Iterable[str] = (),
     redact_private_ips: bool = True,
+    redact_financial: bool = True,
     extra_patterns: Sequence[Tuple[str, "str | Pattern[str]"]] = (),
 ) -> RedactionResult:
     """Hide secrets in ``text``.
@@ -328,6 +459,7 @@ def redact(
         redact_ips=redact_ips,
         allow_ips=allow_ips,
         redact_private_ips=redact_private_ips,
+        redact_financial=redact_financial,
         extra_patterns=extra_patterns,
     )
     if not findings:

@@ -259,3 +259,23 @@ def test_extra_patterns():
 def test_type_error_on_non_str():
     with pytest.raises(TypeError):
         redact(None)
+
+
+@pytest.mark.parametrize("text,secret", [
+    ("password: %rR5ke8", "%rR5ke8"),
+    ('admin_password: "$N2GkKFBuCVW@Zs"', "$N2GkKFBuCVW@Zs"),
+    ("pwd=<Abc123>x", "<Abc123>x"),
+])
+def test_passwords_starting_with_symbols(text, secret):
+    assert secret not in redact(text).text
+
+
+@pytest.mark.parametrize("text", [
+    "password: $DB_PASSWORD",
+    "password = %DB_PASS%",
+    "password: {{ vault.db_password }}",
+    "password: (optional)",
+    "password=[REDACTED]",
+])
+def test_password_templates_left_alone(text):
+    assert redact(text).text == text
